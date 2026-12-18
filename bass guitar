@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>物理建模 · 吉他/贝斯演奏模拟器</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0a0c; color: #fff;
+    font-family: -apple-system, "PingFang SC", sans-serif;
+    overflow: hidden; user-select: none;
+    touch-action: none;
+  }
+  #canvas-container {
+    width: 100vw; height: 100vh;
+    display: flex; justify-content: center; align-items: center;
+  }
+  canvas {
+    display: block;
+    box-shadow: 0 0 100px rgba(0,0,0,0.8) inset;
+  }
+  /* UI 控制区 */
+  #ui {
+    position: absolute; top: 20px; right: 20px;
+    display: flex; flex-direction: column; gap: 12px;
+    z-index: 10;
+  }
+  .btn {
+    padding: 10px 20px; border-radius: 8px;
+    background: rgba(30,30,35,0.8);
+    border: 1px solid rgba(255,255,255,0.1);
+    color: #aaa; font-size: 14px; font-weight: 600;
+    letter-spacing: 2px; cursor: pointer;
+    backdrop-filter: blur(10px);
+    transition: all 0.3s;
+  }
+  .btn.active {
+    background: #fff; color: #000;
+    box-shadow: 0 0 20px rgba(255,255,255,0.4);
+  }
+  #info {
+    position: absolute; bottom: 20px; left: 0; width: 100%;
+    text-align: center; color: #555; font-size: 12px;
+    letter-spacing: 3px; pointer-events: none;
+  }
+  /* 过场动画 */
+  #intro {
+    position: absolute; inset: 0; background: #000;
+    z-index: 100; display: flex; justify-content: center; align-items: center;
+    flex-direction: column; transition: opacity 1.5s ease;
+  }
+  #intro h1 {
+    font-size: 24px; font-weight: 200; letter-spacing: 8px;
+    color: #fff; opacity: 0; animation: fadeIn 2s 0.5s forwards;
+  }
+  #intro p {
+    font-size: 12px; color: #666; margin-top: 15px; letter-spacing: 2px;
+    opacity: 0; animation: fadeIn 2s 1.5s forwards;
+  }
+  @keyframes fadeIn { to { opacity: 1; } }
+</style>
+</head>
+<body>
+
+<div id="canvas-container">
+  <canvas id="stage"></canvas>
+</div>
+
+<div id="ui">
+  <button class="btn active" id="btn-guitar">电 吉 他</button>
+  <button class="btn" id="btn-bass">电 贝 斯</button>
+</div>
+<div id="info">点击/滑动琴弦弹奏 · 音高随纵向位置改变</div>
+
+<div id="intro">
+  <h1>PHYSICAL MODELING</h1>
+  <p>点击屏幕开启声音引擎</p>
+</div>
+
+<script>
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+
+let W, H;
+let dpr = window.devicePixelRatio || 1;
+if (dpr > 2) dpr = 2;
+
+function resize() {
+  W = Math.min(window.innerWidth, 600);
+  H = window.innerHeight;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.scale(dpr, dpr);
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ================= 音频引擎 (Karplus-Strong) ================= */
+let audioCtx = null;
+
+// 乐器配置
+const CONFIG = {
+  guitar: {
+    strings: [82.41, 110.00, 146.83, 196.00, 246.94, 329.63], // E2 A2 D3 G3 B3 E4
+    colors: ['#ffd700', '#ffd700', '#c0c0c0', '#c0c0c0', '#cd7f32', '#cd7f32'],
+    thickness: [2, 2, 2.5, 2.5, 3, 3],
+    damping: 0.985, // 泛音衰减速度
+    brightness: 0.5 // 声音亮度
+  },
+  bass: {
+    strings: [41.20, 55.00, 73.42, 98.00], // E1 A1 D2 G2
+    colors: ['#ffd700', '#ffd700', '#c0c0c0', '#c0c0c0'],
+    thickness: [4, 4, 5, 5],
+    damping: 0.99,
+    brightness: 0.2 // 贝斯更沉闷
+  }
+};
+
+let currentInst = 'guitar';
+
+// 初始化音频
+function initAudio() {
+  if (audioCtx) return;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  audioCtx = new AC();
+  document.getElementById('intro').style.opacity = '0';
+  setTimeout(() => document.getElementById('intro').style.display = 'none', 1500);
+}
+
+// Karplus-Strong 拨弦合成器
+function pluckString(freq, instType, velocity) {
+  if (!audioCtx) return;
+
+  const conf = CONFIG[instType];
+  const now = audioCtx.currentTime;
+  
+  // 延迟线长度 = 采样率 / 频率
+  const delayTime = 1 / freq;
+  const bufferSize = Math.floor(audioCtx.sampleRate / freq);
+  
+  // 1. 创建噪声缓冲区 (激励源)
+  const noiseBuffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+  const noiseData = noiseBuffer.getChannelData(0);
+  for (let i = 0; i < bufferSize; i++) {
+    noiseData[i] = Math.random() * 2 - 1;
+  }
+
+  // 2. 音频节点
+  const source = audioCtx.createBufferSource();
+  source.buffer = noiseBuffer;
+
+  // 3. 延迟节点 (形成反馈回路)
+  const delay = audioCtx.createDelay();
+  delay.delayTime.value = delayTime;
+
+  // 4. 低通滤波器 (模拟弦的阻尼与高频衰减)
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.value = conf.brightness * 10000 + 500;
+
+  // 5. 反馈增益 (控制延音长度)
+  const feedback = audioCtx.createGain();
+  feedback.gain.value = conf.damping;
+
+  // 6. 输出包络
+  const gain = audioCtx.createGain();
+  gain.gain.setValueAtTime(velocity, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 5); // 5秒后自然衰减完
+
+  // 连线：噪声 -> 延迟 -> 滤波 -> 反馈 -> 输出
+  source.connect(delay);
+  delay.connect(filter);
+  filter.connect(feedback);
+  feedback.connect(delay); // 反馈回路
+  filter.connect(gain);
+  gain.connect(audioCtx.destination);
+
+  source.start(now);
+  
+  // 释放节点
+  source.onended = () => {
+    setTimeout(() => {
+      try { gain.disconnect(); } catch(e){}
+    }, 5500);
+  };
+}
+
+/* ================= 建模与动画 ================= */
+let strings = []; // 记录琴弦状态
+let particles = []; // 扫弦火花特效
+
+function initStrings() {
+  const conf = CONFIG[currentInst];
+  strings = [];
+  const startX = W * 0.15;
+  const endX = W * 0.85;
+  const spacingY = H * 0.6 / conf.strings.length;
+  const startY = H * 0.2 + spacingY / 2;
+
+  for (let i = 0; i < conf.strings.length; i++) {
+    strings.push({
+      baseY: startY + i * spacingY,
+      x1: startX,
+      x2: endX,
+      color: conf.colors[i],
+      thickness: conf.thickness[i],
+      amplitude: 0, // 震动幅度
+      freq: conf.strings[i],
+      vibrationPhase: 0
+    });
+  }
+}
+
+// 画背景/琴颈
+function drawBackground() {
+  // 深色木纹背景
+  const grad = ctx.createLinearGradient(0, 0, W, H);
+  grad.addColorStop(0, '#1a1412');
+  grad.addColorStop(0.5, '#2a201a');
+  grad.addColorStop(1, '#1a1412');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // 绘制指板 (Fretboard)
+  ctx.fillStyle = '#120d0b';
+  ctx.fillRect(W * 0.15, H * 0.1, W * 0.7, H * 0.75);
+
+  // 绘制品丝 (Frets)
+  const numFrets = currentInst === 'guitar' ? 12 : 8;
+  for (let i = 1; i <= numFrets; i++) {
+    const ratio = 1 - Math.pow(2, -i / 12);
+    const y = H * 0.15 + (H * 0.65) * (i / numFrets);
+    
+    ctx.fillStyle = '#666';
+    ctx.fillRect(W * 0.15, y, W * 0.7, 2);
+
+    // 品位记号 (圆点)
+    if ([3, 5, 7, 9, 12].includes(i)) {
+      ctx.fillStyle = '#ddd';
+      ctx.beginPath();
+      ctx.arc(W * 0.5, y - (H * 0.65 / numFrets / 2), 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 拾音器 (Pickups) - 只有吉他画
+  if (currentInst === 'guitar') {
+    ctx.fillStyle = '#111';
+    ctx.fillRect(W * 0.3, H * 0.65, W * 0.4, 15);
+    ctx.fillRect(W * 0.3, H * 0.8, W * 0.4, 15);
+    // 拾音器上的金属点
+    ctx.fillStyle = '#888';
+    for (let x = W*0.32; x < W*0.68; x += 10) {
+      ctx.fillRect(x, H*0.655, 4, 4);
+      ctx.fillRect(x, H*0.805, 4, 4);
+    }
+  } else {
+    // 贝斯的大号拾音器
+    ctx.fillStyle = '#111';
+    ctx.fillRect(W * 0.25, H * 0.7, W * 0.5, 20);
+    ctx.fillStyle = '#555';
+    for (let x = W*0.27; x < W*0.73; x += 15) {
+      ctx.fillRect(x, H*0.71, 6, 6);
+    }
+  }
+}
+
+function drawStrings() {
+  for (let i = 0; i < strings.length; i++) {
+    const s = strings[i];
+    
+    ctx.save();
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = s.thickness;
+    
+    // 如果正在震动，画波浪线
+    if (s.amplitude > 0.1) {
+      ctx.beginPath();
+      ctx.moveTo(s.x1, s.baseY);
+      
+      const segments = 20;
+      for (let j = 1; j <= segments; j++) {
+        const t = j / segments;
+        const x = s.x1 + (s.x2 - s.x1) * t;
+        // 中间振幅最大，两端固定
+        const envelope = Math.sin(t * Math.PI);
+        const offset = Math.sin(t * Math.PI * 4 + s.vibrationPhase) * s.amplitude * envelope;
+        ctx.lineTo(x, s.baseY + offset);
+      }
+      ctx.stroke();
+      
+      // 物理衰减
+      s.amplitude *= 0.95;
+      s.vibrationPhase += 0.5;
+    } else {
+      // 静止直线
+      ctx.beginPath();
+      ctx.moveTo(s.x1, s.baseY);
+      ctx.lineTo(s.x2, s.baseY);
+      ctx.stroke();
+    }
+    
+    // 高光
+    ctx.strokeStyle = 'rgba(255,255,255,0.4)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(s.x1, s.baseY - 1);
+    ctx.lineTo(s.x2, s.baseY - 1);
+    ctx.stroke();
+    
+    ctx.restore();
+  }
+}
+
+// 扫弦特效
+function addSpark(x, y, color) {
+  for (let i = 0; i < 5; i++) {
+    particles.push({
+      x: x, y: y,
+      vx: (Math.random() - 0.5) * 10,
+      vy: (Math.random() - 0.5) * 10,
+      life: 1,
+      color: color
+    });
+  }
+}
+
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.life -= 0.05;
+    if (p.life <= 0) {
+      particles.splice(i, 1);
+      continue;
+    }
+    ctx.fillStyle = p.color;
+    ctx.globalAlpha = p.life;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* ================= 交互逻辑 ================= */
+let isDragging = false;
+let lastDragY = 0;
+
+function handleInteract(e) {
+  if (!audioCtx) initAudio();
+  
+  const rect = canvas.getBoundingClientRect();
+  const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+  const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+  
+  const x = clientX - rect.left;
+  const y = clientY - rect.top;
+
+  // 判断点击了哪根弦
+  for (let i = 0; i < strings.length; i++) {
+    const s = strings[i];
+    if (y >= s.baseY - 20 && y <= s.baseY + 20) {
+      triggerString(s, x);
+    }
+  }
+}
+
+function triggerString(s, clickX) {
+  // 触发物理震动
+  s.amplitude = 12;
+  s.vibrationPhase = 0;
+
+  // 计算音高（根据纵向位置，越往下音越高，模拟按品）
+  const fretRatio = (s.baseY - H * 0.15) / (H * 0.65);
+  let multiplier = 1;
+  if (clickX > W * 0.3) {
+    // 简单模拟：点击下半部分升调
+    multiplier = 1 + (clickX / W) * 0.5;
+  }
+
+  // 拨弦声
+  pluckString(s.freq * multiplier, currentInst, 0.8);
+  
+  // 特效
+  addSpark(clickX, s.baseY, s.color);
+}
+
+canvas.addEventListener('mousedown', (e) => {
+  isDragging = true;
+  lastDragY = e.clientY;
+  handleInteract(e);
+});
+
+canvas.addEventListener('mousemove', (e) => {
+  if (!isDragging) return;
+  // 扫弦判定：如果在垂直方向移动足够快，连续触发
+  if (Math.abs(e.clientY - lastDragY) > 10) {
+    handleInteract(e);
+    lastDragY = e.clientY;
+  }
+});
+
+window.addEventListener('mouseup', () => isDragging = false);
+
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  isDragging = true;
+  lastDragY = e.touches[0].clientY;
+  handleInteract(e);
+}, { passive: false });
+
+canvas.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  if (!isDragging) return;
+  if (Math.abs(e.touches[0].clientY - lastDragY) > 10) {
+    handleInteract(e);
+    lastDragY = e.touches[0].clientY;
+  }
+}, { passive: false });
+
+canvas.addEventListener('touchend', () => isDragging = false);
+
+/* ================= UI 切换 ================= */
+document.getElementById('btn-guitar').addEventListener('click', () => {
+  if (currentInst === 'guitar') return;
+  currentInst = 'guitar';
+  document.getElementById('btn-guitar').classList.add('active');
+  document.getElementById('btn-bass').classList.remove('active');
+  initStrings();
+  // 切换音效
+  if (audioCtx) {
+    pluckString(164.81, 'guitar', 0.5);
+    pluckString(246.94, 'guitar', 0.5);
+  }
+});
+
+document.getElementById('btn-bass').addEventListener('click', () => {
+  if (currentInst === 'bass') return;
+  currentInst = 'bass';
+  document.getElementById('btn-bass').classList.add('active');
+  document.getElementById('btn-guitar').classList.remove('active');
+  initStrings();
+  // 切换音效
+  if (audioCtx) {
+    pluckString(82.41, 'bass', 0.8);
+  }
+});
+
+/* ================= 主循环 ================= */
+function render() {
+  ctx.clearRect(0, 0, W, H);
+  
+  drawBackground();
+  drawStrings();
+  updateParticles();
+
+  requestAnimationFrame(render);
+}
+
+// 启动
+initStrings();
+requestAnimationFrame(render);
+
+// 初次点击屏幕解锁音频
+window.addEventListener('pointerdown', initAudio, { once: true });
+
+</script>
+</body>
+</html>
